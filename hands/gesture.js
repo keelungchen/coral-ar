@@ -3,8 +3,10 @@
 const WRIST = 0, THUMB_TIP = 4, INDEX_TIP = 8, MIDDLE_BASE = 9;
 // Gap between thumb and index tip, as a share of the palm length. The detector guesses depth poorly when the fingers
 // are half hidden, so depth counts for a quarter only (checked on photos of real hands: touching 0.04-0.25, apart 0.6 and more).
-const PINCH_ON = 0.34, PINCH_OFF = 0.5, DEPTH = 0.25;
-const FORGET_MS = 350;                     // a hand the detector misses for a moment is not let go
+const PINCH_ON = 0.34, PINCH_OFF = 0.5, LOOSE = 0.42, DEPTH = 0.25;
+const PALM = 0.092;                        // metres from the wrist to the middle knuckle of an average adult
+const LET_GO_MS = 350;                     // a hand the detector misses for a moment does not let go,
+const FORGET_MS = 800;                     // and where it was the coral does not cover it for a little longer
 const TURN = Math.PI, TILT = 1.6;          // radians for a move across the short side of the screen
 const PITCH = [0.1, Math.PI / 2], ZOOM = [0.5, 3];
 
@@ -30,7 +32,7 @@ function centreAndSpread(points) {
 
 class Hand {
   constructor(id, now) {
-    Object.assign(this, { id, seenAt: now - 33, pinching: false, votes: 0, speed: 0 });
+    Object.assign(this, { id, seenAt: now - 33, pinching: false, votes: 0, speed: 0, vx: 0, vy: 0, lead: [0, 0] });
     this.fx = new Steady(1.6, 0.012); this.fy = new Steady(1.6, 0.012); this.fr = new Steady(1.2, 0.002);
   }
 
@@ -39,6 +41,12 @@ class Hand {
     const fresh = this.cx === undefined;
     const speed = fresh ? 0 : Math.hypot(cx - this.cx, cy - this.cy) / dt;
     this.speed += (speed - this.speed) * (1 - Math.exp(-dt / 0.08));
+    if (!fresh) {
+      const mix = 1 - Math.exp(-dt / 0.05);
+      this.vx += ((cx - this.cx) / dt - this.vx) * mix;
+      this.vy += ((cy - this.cy) / dt - this.vy) * mix;
+    }
+    this.px = px; this.world = world; this.missed = false;
     this.cx = cx; this.cy = cy; this.seenAt = now;
     this.tips = [px[THUMB_TIP], px[INDEX_TIP]];
     this.x = this.fx.next((px[THUMB_TIP][0] + px[INDEX_TIP][0]) / 2, dt);
@@ -55,10 +63,12 @@ class Hand {
 export class HandReader {
   constructor() { this.hands = []; this.count = 0; }
 
-  /** raw: [{points, world}] from the detector. toScreen maps a video position (0..1) to page pixels. */
+  /** raw: [{points, world}] from the detector; now: when their picture was taken. toScreen maps a video position (0..1) to page pixels. */
   update(raw, now, toScreen) {
     const known = new Set(this.hands);
-    for (const { points, world } of raw) {
+    for (const { points, world: shape } of raw) {
+      // The detector knows the shape of a hand well but not its size, so the size is taken from an average palm.
+      const grow = PALM / Math.max(0.02, gap(shape[WRIST], shape[MIDDLE_BASE], 1)), world = shape.map((p) => ({ x: p.x * grow, y: p.y * grow, z: p.z * grow }));
       const px = points.map((p) => toScreen(p.x, p.y));
       const [cx, cy, spread] = centreAndSpread(px);
       // Pixels per metre at the hand: grows as it comes closer, whatever way the hand is turned.
@@ -72,10 +82,19 @@ export class HandReader {
       else this.hands.push(hand = new Hand(++this.count, now));
       hand.see(px, world, [cx, cy], reach, now);
     }
+    for (const hand of known) hand.missed = true;        // not found this time; it may be back in the next picture
     return this.seen(now);
   }
 
-  seen(now) { return (this.hands = this.hands.filter((h) => now - h.seenAt < FORGET_MS)); }
+  seen(now) {
+    this.hands = this.hands.filter((h) => now - h.seenAt < FORGET_MS);
+    for (const h of this.hands) {            // finding a hand takes a moment; by now it has moved on by `lead`
+      h.fresh = now - h.seenAt < LET_GO_MS;
+      const late = Math.min(0.1, (now - h.seenAt) / 1000) * 0.8;
+      h.lead = [h.vx * late, h.vy * late];
+    }
+    return this.hands;
+  }
 }
 
 /** The coral's pose, moved by pinching hands or by a finger on the screen. */
@@ -99,6 +118,7 @@ export class Grip {
       this.from = { x, y, size, ...this.goal };
       return;
     }
+    if (held.some((h) => h.gap > LOOSE)) return;      // about to let go: opening the hand must not move the coral
     const from = this.from;
     // One hand zooms by moving nearer or farther; the first 10 % is ignored because turning also shifts it a little.
     let grow = Math.log(size / from.size);

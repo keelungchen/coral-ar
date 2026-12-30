@@ -1,71 +1,53 @@
-// The coral you can hold: camera picture at the back, the coral and its fish on top, moved by hands.
-import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+// The coral you can hold: it stands on the printed QR code, hands turn it, and a hand in front of it stays in sight.
+import { CameraLayer } from './cover.js';
 import { Grip, HandReader } from './gesture.js';
-import { MotionWatcher } from './motion.js';
 import { HandTracker } from './tracker.js';
-import { School } from './fish.js';
+import { MotionWatcher } from './motion.js';
+import { Place } from './place.js';
+import { Stage } from './stage.js';
 
-const CORAL = { url: '../model.glb', bytes: 4517996 };
-const FISH = 26;
-const HINT_MS = 7000;     // how long the last hint stays after the first grab
-const MOTION_MS = 80;     // time between two looks for moving objects
+const HINT_MS = 7000;            // how long the last hint stays after the first grab
+const MOTION_MS = 80;            // time between two looks for moving objects
+const BLIND_MS = 600;            // the coral stays where it was this long when its place is out of sight, or as long as a hand
+const GONE_MS = 6000;            // may be covering it; it floats again after this
 
 const $ = (id) => document.getElementById(id);
 const video = $('camera'), canvas = $('scene');
-const view = { width: 1, height: 1, unit: 1 };     // page size in pixels; unit is the short side
-const trouble = { camera: '', coral: '', hands: '' };
+const view = { width: 1, height: 1, unit: 1, focal: 1, fit: [1, 1] };     // page size in pixels; unit is the short side
+const trouble = { camera: '', coral: '', hands: '', place: '' };
 
-// ---------------------------------------------------------------- coral and fish
+// ---------------------------------------------------------------- what is drawn
 
-const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
-const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(30, 1, 0.1, 10);
-const block = new THREE.Group();                   // coral and fish, centred on the coral
-const school = new School(FISH), sun = new THREE.DirectionalLight('#fff6e8', 1.6);
-sun.position.set(0.4, 1, 0.7);
-scene.add(new THREE.HemisphereLight('#ffffff', '#8ea3aa', 2.2), sun, block);
-block.add(school.mesh);
-block.visible = false;
-
-new GLTFLoader().load(CORAL.url, ({ scene: coral }) => {
-  coral.position.sub(new THREE.Box3().setFromObject(coral).getCenter(new THREE.Vector3()));
-  coral.traverse((part) => { if (part.material?.map) part.material.map.anisotropy = 4; });
-  block.add(coral);
-  block.visible = true;
-  $('bar').hidden = true;
-}, ({ loaded }) => { $('bar').style.width = `${Math.min(100, loaded / CORAL.bytes * 100)}%`; }, (error) => {
+const stage = new Stage(canvas, (part) => {
+  $('bar').style.width = `${part * 100}%`;
+  $('bar').hidden = part === 1;
+}, (error) => {
   console.error(error);
   trouble.coral = '珊瑚模型載入失敗，請重新整理。';
 });
+const layer = new CameraLayer(video);
+stage.scene.add(layer.page, layer.shape);
+const place = new Place(() => { trouble.place = 'QR code 讀取無法啟動，珊瑚會浮在畫面上。'; });
 
+/** The camera picture fills the page and is cropped to fit; the 3D camera sees exactly what the real one sees. */
 function layout() {
   view.width = canvas.clientWidth;
   view.height = canvas.clientHeight;
   view.unit = Math.min(view.width, view.height);
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-  renderer.setSize(view.width, view.height, false);
-  camera.aspect = view.width / view.height;
-  const tall = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-  camera.position.z = Math.max(0.42 / (tall * camera.aspect), 0.36 / tall);   // 30 cm of coral plus room for the fish
-  camera.updateProjectionMatrix();
-  camera.updateMatrixWorld();
+  const upright = view.height > view.width, wide = video.videoWidth || (upright ? 9 : 16), high = video.videoHeight || (upright ? 16 : 9);
+  const size = 640 / Math.max(wide, high), scale = Math.max(view.width / (wide * size), view.height / (high * size));
+  view.focal = place.focal * scale;
+  view.fit = [view.width / (wide * size * scale), view.height / (high * size * scale)];
+  stage.layout(view, view.focal);
+  layer.layout(view, view.fit, stage.camera);
 }
 addEventListener('resize', layout);
+video.addEventListener('resize', layout);
 layout();
 
-const sight = { clip: new THREE.Matrix4(), right: new THREE.Vector3(), up: new THREE.Vector3(), toward: new THREE.Vector3() };
-const undo = new THREE.Quaternion();
-
-/** How the viewer sees the block at this moment, in the block's own directions. */
-function lookAtBlock() {
-  block.updateMatrixWorld();
-  sight.clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(block.matrixWorld);
-  undo.copy(block.quaternion).invert();
-  sight.right.set(1, 0, 0).applyQuaternion(undo);
-  sight.up.set(0, 1, 0).applyQuaternion(undo);
-  sight.toward.set(0, 0, 1).applyQuaternion(undo);
-  return Object.assign(sight, view);
-}
+/** Page position of a point in the camera picture (0..1), and back. The front camera's page is mirrored as a whole, by CSS. */
+const toScreen = (x, y) => [((x - 0.5) / view.fit[0] + 0.5) * view.width, ((y - 0.5) / view.fit[1] + 0.5) * view.height];
+const toPicture = (x, y) => [(x / view.width - 0.5) * view.fit[0] + 0.5, (y / view.height - 0.5) * view.fit[1] + 0.5];
 
 // ---------------------------------------------------------------- camera
 
@@ -79,11 +61,13 @@ async function openCamera() {
   // Webcams do not say which way they face; on a computer that is always toward the user.
   const real = stream.getVideoTracks()[0].getSettings().facingMode ?? (matchMedia('(pointer: coarse)').matches ? facing : 'user');
   mirrored = real === 'user';
-  video.classList.toggle('mirrored', mirrored);
+  for (const element of [video, canvas]) element.classList.toggle('mirrored', mirrored);
   video.srcObject = stream;
   await video.play();
+  layout();
   reader.hands = [];
   motion.reset();
+  place.forget();
 }
 
 const cameraProblem = (error) => ({
@@ -133,22 +117,32 @@ document.addEventListener('visibilitychange', () => {
   else video.play().catch(() => {});
 });
 
-/** Page position of a point in the camera picture (0..1). The picture fills the page and is cropped to fit. */
-function toScreen(x, y) {
-  const scale = Math.max(view.width / video.videoWidth, view.height / video.videoHeight);
-  const across = (x - 0.5) * video.videoWidth * scale;
-  return [view.width / 2 + (mirrored ? -across : across), view.height / 2 + (y - 0.5) * video.videoHeight * scale];
+let announced = null, shownTime = -1, shownAt = 0;       // announced: the browser has told of a new picture
+
+function waitForPicture() {
+  video.requestVideoFrameCallback?.(() => { announced = true; waitForPicture(); });
+}
+waitForPicture();
+
+function newPicture(now) {
+  if (!running || video.readyState < 2) return false;
+  const fresh = announced === null ? video.currentTime !== shownTime : announced;      // null: this browser never tells
+  if (!fresh && now - shownAt < 100) return false;
+  if (announced) announced = false;
+  shownTime = video.currentTime;
+  shownAt = now;
+  return true;
 }
 
 // ---------------------------------------------------------------- hands, moving objects, fingers on the screen
 
 const reader = new HandReader(), grip = new Grip(-0.44, 0.7), motion = new MotionWatcher();
 const count = { frames: 0, looks: 0, ms: 0, since: performance.now() };
-let share = 0, ready = false, grabbedAt = 0, movers = [], movedAt = 0;
+let share = 0, ready = false, grabbedAt = 0, stoodAt = 0, movers = [], movedAt = 0;
 
 // ?detector=page and ?detector=cpu switch parts off, to find out what a phone has trouble with.
-const tracker = new HandTracker((hands, ms) => {
-  reader.update(hands, performance.now(), toScreen);
+const tracker = new HandTracker((hands, ms, taken) => {
+  reader.update(hands, taken, toScreen);
   count.looks++;
   count.ms += ms;
 }, () => { trouble.hands = '手部辨識中斷了，請重新整理網頁。'; }, new URLSearchParams(location.search).get('detector') ?? '');
@@ -186,7 +180,7 @@ canvas.addEventListener('pointermove', (event) => {
   if (!from) return;
   const other = [...touches].find(([id]) => id !== event.pointerId)?.[1];
   if (other) grip.scale(apart(to, other) / apart(from, other));
-  else grip.drag(to[0] - from[0], to[1] - from[1], view.unit);
+  else grip.drag((to[0] - from[0]) * (mirrored ? -1 : 1), to[1] - from[1], view.unit);
   touches.set(event.pointerId, to);
 });
 for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, (event) => touches.delete(event.pointerId));
@@ -207,8 +201,8 @@ function markFingers(hands) {
     const hand = hands[i >> 1];
     tip.hidden = !hand;
     if (!hand) return;
-    const [x, y] = hand.tips[i & 1];
-    tip.style.transform = `translate(${x}px, ${y}px)`;
+    const [x, y] = hand.tips[i & 1], at = x + hand.lead[0];
+    tip.style.transform = `translate(${mirrored ? view.width - at : at}px, ${y + hand.lead[1]}px)`;
     tip.classList.toggle('pinching', hand.pinching);
   });
 }
@@ -217,6 +211,10 @@ function hint(hands, now) {
   if (trouble.camera || trouble.coral) return trouble.camera || trouble.coral;
   if (!running) return '';
   if (trouble.hands) return trouble.hands;
+  if (!hands.length && !place.lost) {
+    if (!stoodAt) stoodAt = now;
+    if (now - stoodAt < 3000) return '珊瑚站好了，可以繞著它看';
+  } else if (!hands.length) return trouble.place || (stoodAt ? '看不到 QR code 了，把鏡頭轉回去' : '把印出的 QR code 放進畫面，珊瑚會站上去');
   if (!ready) return share < 1 ? `正在下載手部辨識 ${Math.round(share * 100)}%` : '正在啟動手部辨識…';
   if (!grabbedAt && hands.some((hand) => hand.pinching)) grabbedAt = now;
   if (grabbedAt) return now - grabbedAt < HINT_MS ? '抓住了！移動手來轉動，靠近或遠離鏡頭來縮放' : '';
@@ -225,40 +223,60 @@ function hint(hands, now) {
 
 function write(id, text) { if ($(id).textContent !== text) $(id).textContent = text; }
 
-function writeStats(now) {
+const HOLDS = { both: 'QR＋特徵點', code: 'QR', scene: '特徵點', blur: '移動中' };
+
+function writeStats(now, hands) {
   count.frames++;
   const seconds = (now - count.since) / 1000;
   if (seconds < 1) return;
-  if (running && ready) {
-    write('stats', `畫面 ${Math.round(count.frames / seconds)}／秒　手部 ${Math.round(count.looks / seconds)}／秒　`
-      + `${count.looks ? Math.round(count.ms / count.looks) : '–'} ms　${tracker.where}`);
+  if (running) {
+    const lines = [`畫面 ${Math.round(count.frames / seconds)}／秒　定位 ${place.lost ? '尋找中' : HOLDS[place.anchor.held]} ${place.ms.toFixed(0)} ms`];
+    if (ready) lines.push(`手部 ${Math.round(count.looks / seconds)}／秒　${count.looks ? Math.round(count.ms / count.looks) : '–'} ms　${tracker.where}`);
+    if (hands.length) lines.push(`離鏡頭　手 ${Math.round(hands[0].away * 100)} cm　珊瑚 ${Math.round(-stage.block.position.z * 100)} cm`);
+    write('stats', lines.join('\n'));
   }
   Object.assign(count, { frames: 0, looks: 0, ms: 0, since: now });
 }
 
 // ---------------------------------------------------------------- every frame
 
-let before = performance.now(), held = 0;
-renderer.setAnimationLoop(() => {
+/** Distance of the table behind a page position, in metres. */
+function floor(x, y) {
+  const { R, t } = place.pose, u = (x - view.width / 2) / view.focal, v = (y - view.height / 2) / view.focal;
+  const away = (R[2] * t[0] + R[5] * t[1] + R[8] * t[2]) / (R[2] * u + R[5] * v + R[8]);
+  return away > 0 ? away * place.width : Infinity;
+}
+
+let before = performance.now(), held = 0, stands = false, trustedAt = -Infinity;
+stage.renderer.setAnimationLoop(() => {
   const now = performance.now(), dt = Math.min(0.05, (now - before) / 1000);
   before = now;
+  const all = reader.seen(now), hands = all.filter((hand) => hand.fresh);
+  layer.update(all, view.focal, view, stands ? floor : null);
+  if (newPicture(now)) {
+    // The coral's place is found in the same picture that is drawn behind it, so the two never drift apart.
+    place.take(video, now);
+    layer.take(stage.renderer);
+    const { width, height } = place.canvas, covered = layer.mask(width >> 3, height >> 3, toPicture, view);
+    layer.learn(place.follow(now, covered), width, height, toPicture, covered, covered ? null : place.nearby());
+  }
   if (running) {
     tracker.look(video, now);
     watchForMovers(now);
   } else {
     grip.goal.yaw += dt * 0.25;      // turns by itself until the camera is on
   }
-  const hands = reader.seen(now);
+
+  if (!place.lost || (stands && hands.length)) trustedAt = now;
+  const blind = now - trustedAt;
+  stands = blind < BLIND_MS;
   grip.hold(hands, view.unit);
   held += ((hands.some((hand) => hand.pinching) ? 1 : 0) - held) * (1 - Math.exp(-dt / 0.06));
-
-  const { yaw, pitch, zoom } = grip.step(dt);
-  block.rotation.set(pitch, yaw, 0);
-  block.scale.setScalar(zoom * (1 + held * 0.05));     // swells a little when grabbed
-  school.update(dt, running ? threats(hands) : [], lookAtBlock());
-  renderer.render(scene, camera);
+  stage.move(dt, grip.step(dt), held, { pose: stands ? place.pose : null, width: place.width, visible: stands || blind > GONE_MS });
+  stage.swim(dt, running ? threats(hands) : []);
+  stage.draw();
 
   markFingers(hands);
   write('hint', hint(hands, now));
-  writeStats(now);
+  writeStats(now, hands);
 });

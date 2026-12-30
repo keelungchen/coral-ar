@@ -31,7 +31,7 @@ async function download(url, bytes, onProgress) {
 
 export class HandTracker {
   /**
-   * onHands(hands, ms) is called after every picture, onBroken() when detection stops working.
+   * onHands(hands, ms, taken) is called after every picture, onBroken() when detection stops working.
    * mode: '', 'page' (no worker) or 'cpu'.
    */
   constructor(onHands, onBroken, mode = '') {
@@ -63,6 +63,7 @@ export class HandTracker {
     if (video.currentTime === this.seen && now - this.lastTime < 100) return;      // still the same picture
     this.seen = video.currentTime;
     this.busy = true;
+    this.taken = now;
     const time = this.lastTime = Math.max(this.lastTime + 1, Math.round(now));
     if (this.worker) {
       const shrink = Math.min(1, LONG_SIDE / Math.max(video.videoWidth, video.videoHeight));
@@ -82,7 +83,7 @@ export class HandTracker {
   #answer(hands, ms) {
     this.busy = false;
     this.errors = hands ? 0 : this.errors + 1;
-    if (hands) this.onHands(hands, ms);
+    if (hands) this.onHands(hands, ms, this.taken);
     else if (this.errors === 10) this.onBroken();
   }
 
