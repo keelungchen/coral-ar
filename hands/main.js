@@ -3,11 +3,13 @@ import { CameraLayer } from './cover.js';
 import { Grip, HandReader } from './gesture.js';
 import { HandTracker } from './tracker.js';
 import { MotionWatcher } from './motion.js';
+import { animalMenu } from './menu.js';
 import { Place } from './place.js';
 import { Stage } from './stage.js';
 
 const HINT_MS = 7000;            // how long the last hint stays after the first grab
 const MOTION_MS = 80;            // time between two looks for moving objects
+const PATIENT_MS = 5000;         // a code that is not read for this long is probably too far away or seen too flat
 const BLIND_MS = 600;            // the coral stays where it was this long when its place is out of sight, or as long as a hand
 const GONE_MS = 6000;            // may be covering it; it floats again after this
 
@@ -15,10 +17,21 @@ const $ = (id) => document.getElementById(id);
 const video = $('camera'), canvas = $('scene');
 const view = { width: 1, height: 1, unit: 1, focal: 1, fit: [1, 1] };     // page size in pixels; unit is the short side
 const trouble = { camera: '', coral: '', hands: '', place: '' };
+const asked = new URLSearchParams(location.search);
+
+/** ?m=name shows another coral from this site, made with the model tool; its about.json tells the size of the file. */
+async function whichCoral() {
+  const name = asked.get('m');
+  if (!name || !/^[a-z0-9-]+$/.test(name)) return { url: '../model.glb', bytes: 4517996 };
+  const about = await fetch(`../${name}/about.json`, { cache: 'no-cache' }).then((answer) => (answer.ok ? answer.json() : {})).catch(() => ({}));
+  if (about.title) document.title = about.title;
+  return { url: `../${name}/model.glb?v=${about.bytes ?? 0}`, bytes: about.bytes ?? 5e6, animals: about.animals };
+}
+const coral = await whichCoral();
 
 // ---------------------------------------------------------------- what is drawn
 
-const stage = new Stage(canvas, (part) => {
+const stage = new Stage(canvas, coral, (part) => {
   $('bar').style.width = `${part * 100}%`;
   $('bar').hidden = part === 1;
 }, (error) => {
@@ -28,6 +41,8 @@ const stage = new Stage(canvas, (part) => {
 const layer = new CameraLayer(video);
 stage.scene.add(layer.page, layer.shape);
 const place = new Place(() => { trouble.place = 'QR code 讀取無法啟動，珊瑚會浮在畫面上。'; });
+
+animalMenu({ button: $('choose'), panel: $('animals'), outside: canvas, wanted: asked.get('animals')?.split(',') ?? coral.animals, onChange: (ids) => stage.choose(ids) });
 
 /** The camera picture fills the page and is cropped to fit; the 3D camera sees exactly what the real one sees. */
 function layout() {
@@ -89,6 +104,7 @@ $('start').addEventListener('click', async () => {
     return;
   }
   running = true;
+  openedAt = performance.now();
   $('start').hidden = $('privacy').hidden = true;
   stayAwake();
   const cameras = (await navigator.mediaDevices.enumerateDevices()).filter((device) => device.kind === 'videoinput');
@@ -138,14 +154,14 @@ function newPicture(now) {
 
 const reader = new HandReader(), grip = new Grip(-0.44, 0.7), motion = new MotionWatcher();
 const count = { frames: 0, looks: 0, ms: 0, since: performance.now() };
-let share = 0, ready = false, grabbedAt = 0, stoodAt = 0, movers = [], movedAt = 0;
+let share = 0, ready = false, openedAt = 0, grabbedAt = 0, stoodAt = 0, movers = [], movedAt = 0;
 
 // ?detector=page and ?detector=cpu switch parts off, to find out what a phone has trouble with.
 const tracker = new HandTracker((hands, ms, taken) => {
   reader.update(hands, taken, toScreen);
   count.looks++;
   count.ms += ms;
-}, () => { trouble.hands = '手部辨識中斷了，請重新整理網頁。'; }, new URLSearchParams(location.search).get('detector') ?? '');
+}, () => { trouble.hands = '手部辨識中斷了，請重新整理網頁。'; }, asked.get('detector') ?? '');
 tracker.load((part) => { share = part; }).then(() => { ready = true; }, (error) => {
   console.error(error);
   trouble.hands = '手部辨識無法啟動，仍可用手指在螢幕上轉動珊瑚。';
@@ -214,7 +230,11 @@ function hint(hands, now) {
   if (!hands.length && !place.lost) {
     if (!stoodAt) stoodAt = now;
     if (now - stoodAt < 3000) return '珊瑚站好了，可以繞著它看';
-  } else if (!hands.length) return trouble.place || (stoodAt ? '看不到 QR code 了，把鏡頭轉回去' : '把印出的 QR code 放進畫面，珊瑚會站上去');
+  } else if (!hands.length) {
+    if (trouble.place) return trouble.place;
+    if (stoodAt) return '看不到 QR code 了，把鏡頭轉回去';
+    return now - openedAt < PATIENT_MS ? '把印出的 QR code 放進畫面，珊瑚會站上去' : '還沒讀到 QR code。靠近到 30 公分內，從上方看';
+  }
   if (!ready) return share < 1 ? `正在下載手部辨識 ${Math.round(share * 100)}%` : '正在啟動手部辨識…';
   if (!grabbedAt && hands.some((hand) => hand.pinching)) grabbedAt = now;
   if (grabbedAt) return now - grabbedAt < HINT_MS ? '抓住了！移動手來轉動，靠近或遠離鏡頭來縮放' : '';
